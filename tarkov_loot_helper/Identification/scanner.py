@@ -4,14 +4,15 @@ plus equipped items in the gear slot panels."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
 
 from tarkov_loot_helper.Application.api import Item
 from tarkov_loot_helper.Configuration.config import Settings
-from tarkov_loot_helper.Identification.equipment import detect_equipped
+from tarkov_loot_helper.Identification.cache import CachedTile, ScanCaches, thumbnail
+from tarkov_loot_helper.Identification.equipment import EQUIP_TYPES, detect_equipped
 from tarkov_loot_helper.Identification.grid import Grid, Region, detect_grids, split_items
 from tarkov_loot_helper.Identification.grid import find_square_slots
 from tarkov_loot_helper.Identification.identify import Identifier
@@ -56,6 +57,8 @@ class ScanResult:
     grids: list[Grid]
     detections: list[Detection]
     ocr: list[OcrLine]
+    # inspect windows (x, y, w, h): floating panels that don't scroll with the inventory
+    windows: list[tuple[int, int, int, int]] = field(default_factory=list)
 
     @property
     def identified(self) -> list[Detection]:
@@ -81,13 +84,15 @@ def _region_text(lines: list[OcrLine], reg: Region, grid: Grid) -> tuple[str, st
     return name, caliber
 
 
-def _region_capacity(lines: list[OcrLine], reg: Region, grid: Grid, bgr: np.ndarray) -> int:
+def _region_capacity(lines: list[OcrLine], reg: Region, grid: Grid, bgr: np.ndarray,
+                     reread: bool = True) -> int:
     """Magazine size from the "rounds/capacity" counter in the tile's bottom-right
-    corner (e.g. "0/17" -> 17). Returns 0 if there is no counter."""
+    corner (e.g. "0/17" -> 17). Returns 0 if there is no counter. Without reread,
+    only the full-screen OCR text is used (fast, but may miss the counter)."""
     x, y, w, h = reg.rect
     band = 0.32 * grid.pitch_y
     text = _words_in(lines, x + 0.3 * w, y + h - band, x + w, y + h)
-    if "/" not in text:  # the full-screen pass may have missed it: re-read magnified
+    if "/" not in text and reread:  # the full-screen pass may have missed it: re-read magnified
         strip = bgr[int(y + h - band):y + h, int(x + 0.3 * w):x + w]
         if strip.size:
             text = " ".join(line.text for line in read_lines(strip, 3.0))
@@ -95,6 +100,15 @@ def _region_capacity(lines: list[OcrLine], reg: Region, grid: Grid, bgr: np.ndar
     text = text.upper().replace("Ø", "0").replace("O", "0").replace("I", "1").replace("L", "1")
     m = re.search(r"(\d{1,3})\s*/\s*(\d{1,3})", text)
     return int(m.group(2)) if m else 0
+
+
+def _overlap(a, b) -> float:
+    """Intersection over the smaller of two (x, y, w, h) rects."""
+    ix = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    iy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    if ix <= 0 or iy <= 0:
+        return 0.0
+    return ix * iy / max(1, min(a[2] * a[3], b[2] * b[3]))
 
 
 def _drop_quick_use_bar(grids: list[Grid], lines: list[OcrLine] = (), cell: float = 84.0) -> list[Grid]:
@@ -177,25 +191,20 @@ def _tooltip_candidates(lines: list[OcrLine]) -> list[tuple[str, tuple[int, int,
     return out
 
 
-def _find_tooltips(lines: list[OcrLine], identifier: Identifier, windows=(), cell: float = 84.0) -> list[Tooltip]:
-    """When the mouse rests on an item, Tarkov shows its full name in a tooltip next
-    to the cursor. Find OCR text that is an item's full name (skipping inspect
-    window titles, which also show full names)."""
+def _tooltip_match(text: str, identifier: Identifier) -> tuple[Item | None, float, float]:
+    """(best item, its score, runner-up score) for a line of text read as an item's
+    full name. Depends only on the text, so results are remembered: the same
+    labels are on screen scan after scan."""
     from difflib import SequenceMatcher
 
     from tarkov_loot_helper.Identification.textmatch import normalise
-    found: list[tuple[float, Tooltip]] = []
-    for text, rect in _tooltip_candidates(lines):
-        cx, cy = rect[0] + rect[2] / 2, rect[1] + rect[3] / 2
-        if any(in_title_band(b, rect[0] + 4, rect[1] + 4, cell) for b in windows):
-            continue
-        if len(normalise(text)) < 10:
-            continue
-        best, best_s, second = None, 0.0, 0.0
-        key = normalise(text)
-        words = {normalise(w) for w in text.split() if len(normalise(w)) >= 2}
-        if len(words) < 2:
-            continue
+    memo = identifier.memo.setdefault("tooltip", {})
+    if text in memo:
+        return memo[text]
+    best, best_s, second = None, 0.0, 0.0
+    key = normalise(text)
+    words = {normalise(w) for w in text.split() if len(normalise(w)) >= 2}
+    if len(words) >= 2:
         for it in identifier.items.values():
             if it.is_preset:
                 continue
@@ -204,7 +213,7 @@ def _find_tooltips(lines: list[OcrLine], identifier: Identifier, windows=(), cel
                 continue
             # character similarity + share of the tooltip's words found in the name
             name_words = {normalise(w) for w in it.name.split()}
-            recall = len(words & name_words) / len(words) if words else 0.0
+            recall = len(words & name_words) / len(words)
             ratio = SequenceMatcher(None, key, name).ratio()
             if recall < 0.6 or ratio < 0.7:
                 continue
@@ -213,6 +222,24 @@ def _find_tooltips(lines: list[OcrLine], identifier: Identifier, windows=(), cel
                 best, best_s, second = it, s, best_s
             elif s > second:
                 second = s
+    if len(memo) > 20000:
+        memo.clear()
+    memo[text] = (best, best_s, second)
+    return memo[text]
+
+
+def _find_tooltips(lines: list[OcrLine], identifier: Identifier, windows=(), cell: float = 84.0) -> list[Tooltip]:
+    """When the mouse rests on an item, Tarkov shows its full name in a tooltip next
+    to the cursor. Find OCR text that is an item's full name (skipping inspect
+    window titles, which also show full names)."""
+    from tarkov_loot_helper.Identification.textmatch import normalise
+    found: list[tuple[float, Tooltip]] = []
+    for text, rect in _tooltip_candidates(lines):
+        if any(in_title_band(b, rect[0] + 4, rect[1] + 4, cell) for b in windows):
+            continue
+        if len(normalise(text)) < 10:
+            continue
+        best, best_s, second = _tooltip_match(text, identifier)
         if best is None or best_s < 0.8 or best_s - second < 0.03:
             continue
         lx, ly, lw, lh = rect
@@ -316,12 +343,23 @@ def _drop_duplicate_windows(detections: list[Detection]) -> list[Detection]:
     return [d for d in detections if not (d.kind == "grid" and d.container in drop)]
 
 
-def scan_image(bgr: np.ndarray, settings: Settings, identifier: Identifier) -> ScanResult:
+def scan_image(bgr: np.ndarray, settings: Settings, identifier: Identifier,
+               caches: ScanCaches | None = None) -> ScanResult:
+    """Scan one screenshot. With caches, tiles identified in earlier scans are
+    looked up instead of identified again."""
     cell = settings.cell_px(bgr.shape[0])
     blacklist = set(settings.blacklist)
-    lines = read_lines(bgr, scale=2.0)
     grids, _ = detect_grids(bgr, cell)
+    if not grids:
+        return ScanResult(bgr, [], [], [], [])  # not an inventory screen: skip OCR and the rest
+    lines = read_lines(bgr, scale=2.0)
+    cache = caches.for_screen(lines) if caches is not None else None
     grids = _drop_quick_use_bar(grids, lines, cell)
+    # Gear panels first: a 2x2+ "filled slot" where a gear panel is recognised is
+    # that panel (they look alike), not a rig slot holding one item.
+    equipped = detect_equipped(bgr, lines, [g for g in grids if not g.filled], identifier.items, cell,
+                               identifier.memo.setdefault("equip", {}))
+    grids = [g for g in grids if not (g.filled and any(_overlap(g.rect, eq.rect) > 0.5 for eq in equipped))]
     # Inspect windows: their attachment slots are separate 1x1 squares, found
     # separately; whatever lies under a window is hidden.
     windows = find_windows(lines, cell)
@@ -351,23 +389,39 @@ def scan_image(bgr: np.ndarray, settings: Settings, identifier: Identifier) -> S
         name_text, caliber_text = _region_text(tile_lines, reg, grid)
         if in_window and (is_slot_label(name_text) or is_empty_slot_tile(crop)):
             continue  # empty attachment slot (or built-in armor part)
-        if len(name_text.strip()) < 2 and not reg.looks_empty:
-            # The full-screen pass missed it: re-read just this tile's name strip, magnified.
-            strip = bgr[y:y + int(0.32 * grid.pitch_y), x + w // 5:x + w]
-            for scale in (3.0, 4.0, 2.0) if strip.size else ():  # OCR is fussy about size
-                name_text = " ".join(line.text for line in read_lines(strip, scale))
-                if len(name_text.strip()) >= 2:
-                    break
-        has_text = len(name_text.strip()) >= 2
         # Is there an item at all? Empty slots are a flat see-through background;
         # filled ones have an icon on a coloured tile.
-        if (reg.looks_empty or reg.unsearched) and not has_text:
-            continue  # empty slot, or a loot cell not searched yet
+        if reg.looks_empty and len(name_text.strip()) < 2:
+            continue  # empty slot
         occluded = any(min(x + w, bx + bw) - max(x, bx) > 4 and min(y + h, by + bh) - max(y, by) > 4
                        for bx, by, bw, bh in (t.box for t in tips))
-        capacity = _region_capacity(tile_lines, reg, grid, bgr) if not reg.looks_empty else 0
-        guess, score, method = identifier.identify_region(crop, reg.width, reg.height, name_text, caliber_text,
-                                                          occluded, capacity, extend=occluded)
+        # Seen this tile in an earlier scan? (Not for tiles partly hidden by a tooltip.)
+        key = thumb = entry = None
+        if cache is not None and not occluded:
+            key = cache.key(reg.width, reg.height, name_text, caliber_text,
+                            _region_capacity(tile_lines, reg, grid, bgr, reread=False))
+            thumb = thumbnail(crop, reg.width, reg.height)
+            entry = cache.get(key, thumb)
+        if entry is not None:
+            name_text, guess, score, method = entry.name_text, entry.guess, entry.score, entry.method
+        else:
+            if len(name_text.strip()) < 2:
+                # The full-screen pass missed it: re-read just this tile's name strip, magnified.
+                strip = bgr[y:y + int(0.32 * grid.pitch_y), x + w // 5:x + w]
+                for scale in (3.0, 4.0, 2.0) if strip.size else ():  # OCR is fussy about size
+                    name_text = " ".join(line.text for line in read_lines(strip, scale))
+                    if len(name_text.strip()) >= 2:
+                        break
+            if reg.unsearched and len(name_text.strip()) < 2:
+                guess, score, method = None, 0.0, ""  # a loot cell not searched yet
+            else:
+                capacity = _region_capacity(tile_lines, reg, grid, bgr) if not reg.looks_empty else 0
+                guess, score, method = identifier.identify_region(crop, reg.width, reg.height, name_text,
+                                                                  caliber_text, occluded, capacity,
+                                                                  extend=occluded)
+            if key is not None:
+                cache.put(key, CachedTile(thumb, name_text, guess, score, method))
+        has_text = len(name_text.strip()) >= 2
         if guess is None:
             continue
         if guess.id in blacklist:
@@ -383,14 +437,24 @@ def scan_image(bgr: np.ndarray, settings: Settings, identifier: Identifier) -> S
             # (a clearly framed tile is kept as a "?" guess so the user sees it's there)
         if not confident and score >= 0.6 and not reg.looks_empty and guess.best_price < settings.low_value_threshold:
             confident = True  # a cheap item: being slightly wrong costs little
+        kind = "grid"
+        if grid.filled:
+            # 2x2+ single-item slot: a rig slot holding one item, or a gear panel the
+            # gear detection missed. A gear item's picture is squeezed to fit, so an
+            # icon-only guess means nothing there.
+            if method == "icon" and not confident:
+                continue
+            fits = (guess.width, guess.height) in ((reg.width, reg.height), (reg.height, reg.width))
+            if not fits or EQUIP_TYPES.intersection(guess.types):
+                kind = "equipped"  # labelled with its name and full price, like other gear
         detections.append(Detection(reg.rect, reg.width, reg.height, guess if confident else None, guess,
-                                    score, method, "grid", reg.grid_index, reg.col, reg.row, name_text))
+                                    score, method, kind, reg.grid_index, reg.col, reg.row, name_text))
 
     _apply_tooltips(detections, hovered, cell)
     detections = _drop_duplicate_windows(detections)
     detections += _unplaced_hover(detections, tips, blacklist, cell)
 
-    for eq in detect_equipped(bgr, lines, grids, identifier.items, cell):
+    for eq in equipped:
         if eq.item.id in blacklist:
             continue
         ex, ey, ew, eh = eq.rect
@@ -402,7 +466,7 @@ def scan_image(bgr: np.ndarray, settings: Settings, identifier: Identifier) -> S
             continue
         detections.append(Detection(eq.rect, eq.item.width, eq.item.height, eq.item, eq.item,
                                     eq.score, "equipped", "equipped", name_text=eq.item.short_name))
-    return ScanResult(bgr, grids, detections, lines)
+    return ScanResult(bgr, grids, detections, lines, list(windows))
 
 
 def render_debug(result: ScanResult) -> np.ndarray:

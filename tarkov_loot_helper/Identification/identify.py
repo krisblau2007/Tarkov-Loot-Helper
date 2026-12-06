@@ -58,6 +58,9 @@ def _hue_hist(img: np.ndarray) -> np.ndarray:
 class Identifier:
     def __init__(self, items: dict[str, Item]):
         self.items = items
+        # Results that depend only on text (e.g. tooltip or gear-panel names), kept
+        # between scans. Valid as long as this item list is.
+        self.memo: dict[str, dict] = {}
         self._bank: dict[tuple[int, int], tuple[list[tuple[Item, bool]], np.ndarray]] = {}
 
     def _templates(self, w: int, h: int):

@@ -110,7 +110,9 @@ def _best_name_score(text: str, item: Item) -> float:
 
 
 def detect_equipped(bgr: np.ndarray, lines: list[OcrLine], grids: list[Grid],
-                    items: dict[str, Item], cell: float) -> list[EquippedItem]:
+                    items: dict[str, Item], cell: float, memo: dict | None = None) -> list[EquippedItem]:
+    """Items in the gear slot panels. `memo` remembers name matching results by
+    the text read (they don't change between scans)."""
     candidates = [it for it in items.values()
                   if not it.is_preset and EQUIP_TYPES.intersection(it.types)]
     # Items that share a name with equipment but can't be equipped in a gear panel
@@ -130,13 +132,20 @@ def detect_equipped(bgr: np.ndarray, lines: list[OcrLine], grids: list[Grid],
                  if len(normalise(t)) >= 3]
         if not texts:
             continue
-        scored = [(max(_best_name_score(t, it) for t in texts), it) for it in candidates]
-        top = max((s for s, _ in scored), default=0.0)
-        if top < 0.85:
+        mkey = tuple(sorted(texts))
+        if memo is not None and mkey in memo:
+            top, tied = memo[mkey]
+        else:
+            scored = [(max(_best_name_score(t, it) for t in texts), it) for it in candidates]
+            top = max((s for s, _ in scored), default=0.0)
+            tied = [it for s, it in scored if s >= top - 0.02] if top >= 0.85 else []
+            if tied and max((_best_name_score(t, it) for it in others for t in texts), default=0.0) >= top:
+                tied = []  # e.g. our own dogtag
+            if memo is not None:
+                memo[mkey] = (top, tied)
+        if not tied:
             continue
-        if max((_best_name_score(t, it) for it in others for t in texts), default=0.0) >= top:
-            continue  # e.g. our own dogtag
-        tied = [it for s, it in scored if s >= top - 0.02]
+        tied = list(tied)
 
         crop = bgr[py:py + ph_, px:px + pw]
         if len(tied) > 1:
