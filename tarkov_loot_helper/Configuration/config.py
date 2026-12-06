@@ -22,8 +22,17 @@ class Settings:
     # Monitor to capture (1 = primary in mss numbering).
     monitor: int = 1
     scan_hotkey: str = "f8"
-    hide_hotkey: str = "f9"
+    # Saves the current screen plus an annotated scan of it to debug/.
+    debug_hotkey: str = "f9"
+    # Seconds the overlay stays up after a scan (0 = until hidden). Scrolling restarts it.
     overlay_seconds: int = 15
+    # Move the boxes along with their items when the inventory is scrolled.
+    track_scrolling: bool = True
+    # How often (per second) the screen is re-checked for scrolling.
+    tracking_fps: int = 15
+    # Hide a panel's boxes while it scrolls and show them again once it stops, so
+    # they never trail behind their items.
+    hide_while_scrolling: bool = True
     # Minimum icon-match score (0..1) for an item whose name couldn't be read.
     min_confidence: float = 0.70
     # Show low-confidence guesses in the overlay (dimmed, with a "?").

@@ -1,7 +1,7 @@
 """Settings window (UI scale, monitor, hotkeys, thresholds)."""
 from __future__ import annotations
 
-from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
                              QLineEdit, QSpinBox)
 
 from tarkov_loot_helper.Configuration.config import Settings
@@ -27,14 +27,27 @@ class SettingsDialog(QDialog):
         form.addRow("Monitor", self.monitor)
 
         self.scan_key = QLineEdit(settings.scan_hotkey)
-        form.addRow("Scan hotkey", self.scan_key)
-        self.hide_key = QLineEdit(settings.hide_hotkey)
-        form.addRow("Hide overlay hotkey", self.hide_key)
+        form.addRow("Auto-scan on/off hotkey", self.scan_key)
+        self.debug_key = QLineEdit(settings.debug_hotkey)
+        form.addRow("Save debug images hotkey", self.debug_key)
 
         self.seconds = QSpinBox(minimum=0, maximum=600)
         self.seconds.setValue(settings.overlay_seconds)
         self.seconds.setSpecialValueText("Until hidden")
         form.addRow("Overlay duration (s)", self.seconds)
+
+        self.track = QCheckBox("Move boxes when the inventory scrolls")
+        self.track.setChecked(settings.track_scrolling)
+        form.addRow("Follow scrolling", self.track)
+        self.fps = QSpinBox(minimum=2, maximum=60)
+        self.fps.setValue(settings.tracking_fps)
+        self.fps.setToolTip("Higher follows fast scrolling more smoothly but uses more CPU.")
+        form.addRow("Scroll checks per second", self.fps)
+        self.hide_scroll = QCheckBox("Hide boxes while a panel is scrolling")
+        self.hide_scroll.setChecked(settings.hide_while_scrolling)
+        self.hide_scroll.setToolTip("Boxes reappear as soon as the panel stops. When off, boxes follow "
+                                    "the scroll but can trail slightly behind their items.")
+        form.addRow("", self.hide_scroll)
 
         self.conf = QDoubleSpinBox(minimum=0.0, maximum=1.0, singleStep=0.05, decimals=2)
         self.conf.setValue(settings.min_confidence)
@@ -65,8 +78,11 @@ class SettingsDialog(QDialog):
         s.base_cell_px = self.base_cell.value()
         s.monitor = self.monitor.value()
         s.scan_hotkey = self.scan_key.text().strip() or "f8"
-        s.hide_hotkey = self.hide_key.text().strip() or "f9"
+        s.debug_hotkey = self.debug_key.text().strip() or "f9"
         s.overlay_seconds = self.seconds.value()
+        s.track_scrolling = self.track.isChecked()
+        s.tracking_fps = self.fps.value()
+        s.hide_while_scrolling = self.hide_scroll.isChecked()
         s.min_confidence = self.conf.value()
         s.valuable_per_slot = self.valuable.value()
         s.game_mode = self.mode.currentText()

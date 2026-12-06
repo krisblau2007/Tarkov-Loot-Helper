@@ -35,6 +35,9 @@ class Grid:
     cols: int
     rows: int
     slot: bool = False  # a single-item slot found by _long_slots (never merged)
+    # A 2x2 or bigger slot filled by one item. Gear panels look the same, so the
+    # scanner drops these when a gear panel is recognised there.
+    filled: bool = False
 
     def cell_rect(self, c: int, r: int) -> tuple[int, int, int, int]:
         x = self.x0 + c * self.pitch_x
@@ -170,9 +173,10 @@ def detect_grids(bgr: np.ndarray, cell: float) -> tuple[list[Grid], tuple[np.nda
 
 
 def _long_slots(pts: np.ndarray, grids: list[Grid], cell: float, horiz, vert, tol: float) -> list[Grid]:
-    """Rig/pocket slots holding a single 1x2 or 1x3 item (e.g. a magazine) have no
-    crossings in the middle, so the lattice search can't see them. Find them as
-    rectangles 1 cell wide and 2-3 cells long whose four sides are unbroken lines."""
+    """Rig/pocket slots holding a single item that fills them (e.g. a 1x2 magazine,
+    or a 2x2 plushie in a 2x2 rig slot) have no crossings in the middle, so the
+    lattice search can't see them. Find them as rectangles of 1x2 up to 3x3 cells
+    whose four sides are unbroken lines."""
     found: list[Grid] = []
     # Slot borders are often doubled (slot outline + the item's own frame a few px in),
     # so allow the side check a few px of slack across the line.
@@ -195,7 +199,7 @@ def _long_slots(pts: np.ndarray, grids: list[Grid], cell: float, horiz, vert, to
         return False
 
     for x, y in pts:
-        for kx, ky in ((1, 2), (1, 3), (2, 1), (3, 1)):
+        for kx, ky in ((1, 2), (1, 3), (2, 1), (3, 1), (2, 2), (2, 3), (3, 2), (3, 3)):
             tr = near(x + kx * cell, y)
             bl = near(x, y + ky * cell)
             if tr is None or bl is None:
@@ -203,12 +207,13 @@ def _long_slots(pts: np.ndarray, grids: list[Grid], cell: float, horiz, vert, to
             br = near(tr[0], bl[1])
             if br is None:
                 continue
-            g = Grid(float(x), float(y), (tr[0] - x) / kx, (bl[1] - y) / ky, kx, ky, slot=True)
+            g = Grid(float(x), float(y), (tr[0] - x) / kx, (bl[1] - y) / ky, kx, ky, slot=True,
+                     filled=kx > 1 and ky > 1)
             if overlaps(g.rect, grids + found):
                 continue
             # the long sides must be clear; the short ends may be partly covered by the
             # item's counter or art
-            th, tv = (0.85, 0.6) if kx > ky else (0.6, 0.85)
+            th, tv = (0.85, 0.6) if kx > ky else (0.6, 0.85) if ky > kx else (0.85, 0.85)
             sides = (_segment_present(horiz_w, x, y, tr[0], tr[1], th)
                      and _segment_present(horiz_w, bl[0], bl[1], br[0], br[1], th)
                      and _segment_present(vert_w, x, y, bl[0], bl[1], tv)
@@ -291,7 +296,7 @@ def _snap_slot(g: Grid, horiz, vert, cell: float) -> Grid:
 
     dx = max(range(-6, max(-5, w - tw + 7)), key=lambda d: (col_score(x + d) + col_score(x + d + tw), -abs(d)))
     dy = max(range(-6, max(-5, h - th + 7)), key=lambda d: (row_score(y + d) + row_score(y + d + th), -abs(d)))
-    return Grid(g.x0 + dx, g.y0 + dy, tw / g.cols, th / g.rows, g.cols, g.rows, slot=True)
+    return Grid(g.x0 + dx, g.y0 + dy, tw / g.cols, th / g.rows, g.cols, g.rows, slot=True, filled=g.filled)
 
 
 def _same_lattice(a: Grid, b: Grid, tol: float) -> bool:
@@ -613,6 +618,11 @@ def split_items(bgr: np.ndarray, grids: list[Grid], occluders=(), forced=(), cel
             # between them (rig pouches). Each slot holds its own item.
             v_strong[:, :] = True
             h_strong[:, :] = True
+        if g.slot:
+            # A single-item slot holds exactly one item: never split it, even where
+            # the item's picture has a sharp edge across the middle.
+            v_strong[:, 1:-1] = False
+            h_strong[1:-1, :] = False
 
         # Known item placements (e.g. the hovered item, whose highlight hides its frame).
         for fgi, (fx, fy, fw, fh) in forced:

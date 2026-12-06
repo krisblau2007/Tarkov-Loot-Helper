@@ -6,6 +6,7 @@ it uses the OCR language packs already present for the user's Windows language.
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass
 
 import cv2
@@ -39,6 +40,10 @@ class OcrLine:
 
 
 _engine = None
+# The engine runs one recognition at a time ("Another RecognizeAsync operation is
+# already running"): calls from different threads (auto-scan, screen checks,
+# one-time scans) take turns.
+_engine_lock = threading.Lock()
 
 
 def _get_engine():
@@ -67,7 +72,9 @@ def read_lines(bgr: np.ndarray, scale: float = 2.0) -> list[OcrLine]:
     max_dim = OcrEngine.max_image_dimension
     if max(img.shape[:2]) > max_dim:  # tile very large images
         return _read_tiled(bgr, scale, max_dim)
-    result = asyncio.run(_recognize(engine, _to_bitmap(img)))
+    bmp = _to_bitmap(img)
+    with _engine_lock:
+        result = asyncio.run(_recognize(engine, bmp))
     lines = []
     for line in result.lines:
         words = [OcrWord(w.text, int(w.bounding_rect.x / scale), int(w.bounding_rect.y / scale),
